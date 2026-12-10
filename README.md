@@ -32,9 +32,12 @@ docker run -d --name vortex-client \
   --cap-add NET_ADMIN --cap-add NET_RAW \
   -p 8080:8080 -p 8443:8443 \
   -e SERVER_HOST=<server-vm-ip> \
+  -e VORTEX_PASSWORD=<choose-a-password> \
   --restart unless-stopped \
   ajaymare/vortex-client:latest
 ```
+
+**Authentication:** the client dashboard and API require HTTP Basic auth (user `vortex`, or `VORTEX_USER`). Set `VORTEX_PASSWORD`; if unset, a random password is generated and printed in the container log (`docker logs vortex-client`).
 
 **Access:**
 - Client dashboard: `https://<client-ip>:8443` or `http://<client-ip>:8080`

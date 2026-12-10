@@ -1,17 +1,20 @@
 """Vortex Client — Flask Web UI + REST API."""
 import os
+import hmac
+import secrets
 import time
 import socket
 import logging
 import threading
 import subprocess
-from flask import Flask, render_template, jsonify, request, send_file
+from flask import Flask, render_template, jsonify, request, send_file, Response
 from werkzeug.utils import secure_filename
 
 from traffic_engine import TrafficEngine, REALWORLD_PROFILES
 from security_engine import SecurityTestEngine, CustomPatternStore
 import network_shaper
 from router_shaper import router_manager
+from validators import valid_host, valid_port
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(name)s %(levelname)s %(message)s')
@@ -23,6 +26,29 @@ security_engine = SecurityTestEngine(custom_store=custom_pattern_store)
 
 SERVER_HOST = os.environ.get('SERVER_HOST', '').strip()
 STANDALONE = not SERVER_HOST
+
+# ─── Authentication ──────────────────────────────────────
+# The API drives privileged network tooling, so every route requires HTTP Basic auth.
+# Set VORTEX_PASSWORD (user: VORTEX_USER, default "vortex"); if unset a random one is
+# generated and logged at startup.
+AUTH_USER = os.environ.get('VORTEX_USER', 'vortex')
+AUTH_PASSWORD = os.environ.get('VORTEX_PASSWORD', '')
+if not AUTH_PASSWORD:
+    AUTH_PASSWORD = secrets.token_urlsafe(16)
+    logging.getLogger('vortex.auth').warning(
+        "VORTEX_PASSWORD not set — generated credentials: %s / %s", AUTH_USER, AUTH_PASSWORD)
+
+
+@app.before_request
+def _require_auth():
+    a = request.authorization
+    if a and a.type == 'basic' and a.password is not None \
+            and hmac.compare_digest((a.username or '').encode(), AUTH_USER.encode()) \
+            and hmac.compare_digest(a.password.encode(), AUTH_PASSWORD.encode()):
+        return None
+    return Response('Authentication required', 401,
+                    {'WWW-Authenticate': 'Basic realm="Vortex"'})
+
 
 # Global proxy configuration
 _proxy_config = {
@@ -76,7 +102,7 @@ def start_traffic():
                 'enabled': True,
                 'type': config.pop('proxy_type', 'http'),
                 'host': custom_host,
-                'port': int(config.pop('proxy_port', 8080)),
+                'port': config.pop('proxy_port', 8080),
                 'username': config.pop('proxy_user', ''),
                 'password': config.pop('proxy_pass', ''),
             }
@@ -332,10 +358,18 @@ def proxy_config():
     if request.method == 'GET':
         return jsonify(_proxy_config)
     data = _get_json()
+    host = data.get('host', '')
+    port = data.get('port', 8080)
+    if host and not valid_host(host):
+        return jsonify({"ok": False, "message": "Invalid proxy host"}), 400
+    if not valid_port(port):
+        return jsonify({"ok": False, "message": "Invalid proxy port"}), 400
+    if data.get('type', 'http') not in ('http', 'socks5'):
+        return jsonify({"ok": False, "message": "Invalid proxy type"}), 400
     _proxy_config['enabled'] = bool(data.get('enabled', False))
     _proxy_config['type'] = data.get('type', 'http')
-    _proxy_config['host'] = data.get('host', '')
-    _proxy_config['port'] = int(data.get('port', 8080))
+    _proxy_config['host'] = host
+    _proxy_config['port'] = int(port)
     _proxy_config['username'] = data.get('username', '')
     _proxy_config['password'] = data.get('password', '')
     return jsonify({"ok": True, "message": "Proxy config updated", "config": _proxy_config})
@@ -354,6 +388,8 @@ def proxy_test():
 
     if not host:
         return jsonify({"ok": False, "message": "Proxy host not configured"}), 400
+    if not valid_host(host) or not valid_port(port):
+        return jsonify({"ok": False, "message": "Invalid proxy host/port"}), 400
 
     auth = f"{username}:{password}@" if username else ""
     if ptype == 'socks5':
